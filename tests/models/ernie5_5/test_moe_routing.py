@@ -12,7 +12,10 @@ from vllm_ernie.models.ernie5_5.nvidia.moe import (
     split_sigmoid_sum,
 )
 
-pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+requires_cuda = pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="CUDA required",
+)
 
 
 def _router_logits(num_tokens):
@@ -33,6 +36,7 @@ def _router_logits(num_tokens):
 
 
 @pytest.mark.parametrize("num_tokens", [0, 1, 7, 256, 65536])
+@requires_cuda
 def test_split_sigmoid_sum(num_tokens):
     """Bitwise torch's ``sigmoid(l0) + sigmoid(l1)``."""
     set_random_seed(0)
@@ -41,6 +45,7 @@ def test_split_sigmoid_sum(num_tokens):
     assert torch.equal(split_sigmoid_sum(logits, 512), ref)
 
 
+@requires_cuda
 def test_split_sigmoid_sum_strided():
     set_random_seed(0)
     logits = (torch.randn(7, 2048, device="cuda", dtype=torch.float32) * 4)[:, ::2]
@@ -52,6 +57,7 @@ def test_split_sigmoid_sum_strided():
 @pytest.mark.parametrize("renormalize", [True, False])
 @pytest.mark.parametrize("topk", [10, 8, 3])
 @pytest.mark.parametrize("ties", [False, True])
+@requires_cuda
 def test_fused_routing_matches_torch(num_tokens, renormalize, topk, ties):
     """Bitwise the torch routing, ids in the same torch.topk(sorted=False) slots."""
     set_random_seed(0)
@@ -72,6 +78,7 @@ def test_fused_routing_matches_torch(num_tokens, renormalize, topk, ties):
 
 
 @pytest.mark.parametrize("fused", [True, False])
+@requires_cuda
 def test_routing_masks_padding_rows(monkeypatch, fused):
     from vllm_ernie.models.ernie5_5.nvidia import moe
 
@@ -98,7 +105,7 @@ def test_padding_mask_shorter_than_tokens(monkeypatch):
 
     from vllm_ernie.models.ernie5_5.nvidia import moe
 
-    is_padding = torch.zeros(16, dtype=torch.bool, device="cuda")
+    is_padding = torch.zeros(16, dtype=torch.bool)
     monkeypatch.setattr(moe.envs, "VLLM_MOE_SKIP_PADDING", True)
     monkeypatch.setattr(moe, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(
@@ -110,7 +117,83 @@ def test_padding_mask_shorter_than_tokens(monkeypatch):
     assert moe._padding_mask(64) is None
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
+def test_loop_routing_selects_pass_bias_and_breaks_ties_by_expert_id(device):
+    # With k=3, the tied fourth expert must be left out even though its raw
+    # routing score is large. Cover both media and text rows in both passes.
+    scores = torch.tensor([0.25, 0.5, 0.75, 1.0, 0.25, 0.5, 0.75, 1.0], device=device)
+    ids = torch.tensor([100, 101, 100, 101], device=device)
+    passes = torch.tensor([0, 0, 1, 1], device=device)
+    packed = torch.column_stack((scores.expand(4, -1), ids == 101, passes))
+    first = torch.tensor([3.0, 3.0, 3.0, 3.0, 0.0, 0.0, 0.0, 0.0], device=device)
+    second = first.roll(1)
+    mm_first, mm_second = first.roll(4), second.roll(4)
+    scale = torch.arange(1, 9, device=device, dtype=torch.float32)
+    weights, expert_ids = ernie5_5_routing(
+        None,
+        packed,
+        3,
+        True,
+        bias=first - scores,
+        scale=scale,
+        multimodal_bias=mm_first - scores,
+        pass_biases=torch.nn.ParameterList([second - scores]),
+        multimodal_pass_biases=torch.nn.ParameterList([mm_second - scores]),
+    )
+    expected_ids = torch.tensor(
+        [[0, 1, 2], [4, 5, 6], [1, 2, 3], [0, 5, 6]], device=device, dtype=torch.int32
+    )
+    raw_weights = scores[expected_ids.long()]
+    expected_weights = raw_weights / raw_weights.sum(-1, keepdim=True)
+    expected_weights *= scale[expected_ids.long()]
+    torch.testing.assert_close(expert_ids, expected_ids)
+    torch.testing.assert_close(weights, expected_weights)
+
+
+@pytest.mark.parametrize("fused", [True, False])
+@requires_cuda
+def test_multimodal_routing_replays_with_new_mask(monkeypatch, fused):
+    from vllm_ernie.models.ernie5_5.nvidia import moe
+
+    logits = torch.arange(-12, 12, dtype=torch.float32, device="cuda").view(3, 8) / 4
+    logits = torch.cat((logits, logits), dim=1)
+    scores = logits[:, :8].sigmoid() + logits[:, 8:].sigmoid()
+    text_bias = torch.zeros(8, dtype=scores.dtype, device="cuda")
+    multimodal_bias = -torch.arange(8, dtype=scores.dtype, device="cuda")
+    scale = torch.arange(1, 9, dtype=scores.dtype, device="cuda")
+    input_ids = torch.zeros(3, dtype=torch.long, device="cuda")
+    padding = torch.tensor([False, False, True], device="cuda")
+    monkeypatch.setattr(moe, "_padding_mask", lambda n: padding[:n])
+
+    def route():
+        packed = split_sigmoid_sum(logits, 8, input_ids == 101)
+        return ernie5_5_routing(
+            None,
+            packed if fused else packed.double(),
+            3,
+            True,
+            bias=text_bias,
+            scale=scale,
+            multimodal_bias=multimodal_bias,
+        )
+
+    route()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        weights, ids = route()
+    for tokens in ([100, 101, 101], [101, 102, 101]):
+        input_ids.copy_(torch.tensor(tokens, device="cuda"))
+        graph.replay()
+        bias = torch.where(input_ids[:, None] == 101, multimodal_bias, text_bias)
+        expected_weights, expected_ids = _ernie5_5_routing_torch(
+            scores, 3, True, bias, scale, padding
+        )
+        torch.testing.assert_close(ids, expected_ids)
+        torch.testing.assert_close(weights, expected_weights)
+
+
 @pytest.mark.parametrize("topk", [10, 3])
+@requires_cuda
 def test_fused_routing_nonfinite_rows(topk):
     """NaN and all -inf rows still give TOPK distinct in-range experts."""
     set_random_seed(0)

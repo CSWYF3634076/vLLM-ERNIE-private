@@ -1241,6 +1241,9 @@ class Ernie5_5DSAAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
+        *,
+        loop_latent: list[torch.Tensor] | None = None,
+        lowrank_weights: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         q_c, kv_lora = self.fused_qkv_a_proj(hidden_states)[0].split(
@@ -1255,13 +1258,29 @@ class Ernie5_5DSAAttention(nn.Module):
             positions, q[..., self.qk_nope_head_dim :], k_pe.unsqueeze(1)
         )
 
+        c1, kpe1 = None, None
+        if loop_latent is not None:
+            if lowrank_weights is None:
+                loop_latent.extend((kv_c_normed, k_pe))
+            else:
+                c1, kpe1 = loop_latent
+
         attn_out = torch.empty(
             (num_tokens, self.num_local_heads * self.v_head_dim),
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
         self._indexer_and_attn(
-            hidden_states, q_c, positions, q, kv_c_normed, k_pe, attn_out
+            hidden_states,
+            q_c,
+            positions,
+            q,
+            kv_c_normed,
+            k_pe,
+            attn_out,
+            c1,
+            kpe1,
+            lowrank_weights,
         )
         o = self.vha(attn_out.view(num_tokens, self.num_local_heads, self.v_head_dim))
         if self._fused_wo_b is not None:
@@ -1278,6 +1297,9 @@ class Ernie5_5DSAAttention(nn.Module):
         kv_c_normed: torch.Tensor,
         k_pe: torch.Tensor,
         out: torch.Tensor,
+        c1: torch.Tensor | None,
+        kpe1: torch.Tensor | None,
+        lowrank_weights: tuple[torch.Tensor, ...] | None,
     ) -> None:
         """Indexer, window merge and sparse MLA in one eager segment."""
         num_tokens = hidden_states.shape[0]
@@ -1288,5 +1310,23 @@ class Ernie5_5DSAAttention(nn.Module):
             positions[:num_tokens],
             self.window,
         )
+        if lowrank_weights is not None:
+            context = get_forward_context()
+            if context.attn_metadata is None:
+                out.zero_()
+                return
+            assert c1 is not None and kpe1 is not None
+            result = self.loop_delta_cache.attend(
+                q,
+                c1,
+                kpe1,
+                kv_c_normed,
+                lowrank_weights,
+                self.indexer.topk_indices_buffer,
+                context.attn_metadata,
+                context.slot_mapping,
+            )
+            out.copy_(result.flatten(1))
+            return
         self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
         out.copy_(self.mla_attn(q, kv_c_normed, k_pe, output_shape=out.shape))

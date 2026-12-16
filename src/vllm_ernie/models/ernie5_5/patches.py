@@ -9,6 +9,8 @@ from typing import Literal, get_args
 
 from vllm.logger import init_logger
 
+from . import ERNIE_FLASH_ARCH
+
 logger = init_logger(__name__)
 
 ERNIE5_MODEL_TYPE = "ernie5_5_moe"
@@ -19,6 +21,7 @@ ERNIE5_TOKENIZER_MODE = "ernie5_5"
 ERNIE5_BREAKABLE_CUDAGRAPH_ARCHITECTURES = (
     "Ernie5_5MoeMTPModel",
     "Ernie5_5_MoeForCausalLM",
+    ERNIE_FLASH_ARCH,
 )
 
 _applied = False
@@ -43,6 +46,22 @@ def _patch_breakable_cudagraph() -> None:
         | set(ERNIE5_BREAKABLE_CUDAGRAPH_ARCHITECTURES)
     )
     vllm_config_mod.default_breakable_cudagraph_architectures.cache_clear()
+
+
+def _patch_multimodal_expert_weight_filter() -> None:
+    from vllm.model_executor.model_loader import weight_utils
+
+    orig = weight_utils.should_skip_weight
+
+    @functools.wraps(orig)
+    def should_skip_weight(weight_name, local_expert_ids):
+        # Multimodal encoder experts are replicated. Raw decoder expert IDs are sharded
+        # across EP ranks, while every rank needs the entire tower.
+        if weight_name.startswith("model.encoder."):
+            return False
+        return orig(weight_name, local_expert_ids)
+
+    weight_utils.should_skip_weight = should_skip_weight
 
 
 def _is_ernie5_deepseek_mla(hf_text_config) -> bool:
@@ -283,9 +302,7 @@ def _patch_enable_thinking() -> None:
     from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 
     for cls in (ChatCompletionRequest, ResponsesRequest):
-        cls.build_chat_params = _without_injected_enable_thinking(
-            cls.build_chat_params
-        )
+        cls.build_chat_params = _without_injected_enable_thinking(cls.build_chat_params)
 
 
 def patch_dspark_sample_logits() -> None:
@@ -386,6 +403,7 @@ def apply_patches() -> None:
     _applied = True
     _patch_config_registry()
     _patch_breakable_cudagraph()
+    _patch_multimodal_expert_weight_filter()
     _patch_arch_config_convertors()
     _patch_speculative_config()
     _register_parsers()

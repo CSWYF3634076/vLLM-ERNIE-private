@@ -303,8 +303,11 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
                 yield name, loaded_weight
                 continue
             if name == "model.markov_head.markov_w1.weight":
-                # Stored as [rank, vocab]; nn.Embedding wants [vocab, rank].
-                yield name, loaded_weight.t()
+                # Older exports use [rank, vocab]; the embedding uses [vocab, rank].
+                shape = self.model.markov_head.markov_w1.weight.shape
+                if loaded_weight.shape != shape and loaded_weight.shape == shape[::-1]:
+                    loaded_weight = loaded_weight.t()
+                yield name, loaded_weight
                 continue
             if ".self_attn.linear_kv_proj." in name:
                 # Each stage's context KV comes from the shared projection;

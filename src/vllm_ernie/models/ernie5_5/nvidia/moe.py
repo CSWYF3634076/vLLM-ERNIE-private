@@ -76,30 +76,45 @@ def _sigmoid(x):
 
 
 @triton.jit
-def _split_sigmoid_sum_kernel(logits_ptr, out_ptr, stride, E: tl.constexpr):
+def _split_sigmoid_sum_kernel(
+    logits_ptr, out_ptr, mask_ptr, stride, E: tl.constexpr, HAS_MASK: tl.constexpr
+):
     row = tl.program_id(0)
     offs = tl.arange(0, E)
     l0 = tl.load(logits_ptr + row * stride + offs)
     l1 = tl.load(logits_ptr + row * stride + E + offs)
-    tl.store(out_ptr + row * E + offs, _sigmoid(l0) + _sigmoid(l1))
+    out = out_ptr + row * (E + HAS_MASK)
+    tl.store(out + offs, _sigmoid(l0) + _sigmoid(l1))
+    if HAS_MASK:
+        tl.store(out + E, tl.load(mask_ptr + row).to(tl.float32))
 
 
-def split_sigmoid_sum(logits: torch.Tensor, num_experts: int) -> torch.Tensor:
-    """``sigmoid(logits[:, :E]) + sigmoid(logits[:, E:])`` in one kernel."""
+def split_sigmoid_sum(
+    logits: torch.Tensor,
+    num_experts: int,
+    multimodal_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reduce the two sigmoid scores and optionally append the token mask."""
     num_tokens = logits.shape[0]
+    has_mask = multimodal_mask is not None
     out = torch.empty(
-        (num_tokens, num_experts), dtype=torch.float32, device=logits.device
+        (num_tokens, num_experts + int(has_mask)),
+        dtype=torch.float32,
+        device=logits.device,
     )
     if (
         num_tokens
+        and logits.is_cuda
         and logits.stride(1) == 1
         and triton.next_power_of_2(num_experts) == num_experts
     ):
         _split_sigmoid_sum_kernel[(num_tokens,)](
             logits,
             out,
+            multimodal_mask.contiguous() if multimodal_mask is not None else out,
             logits.stride(0),
             E=num_experts,
+            HAS_MASK=has_mask,
             # Keep denormal results, as torch does.
             enable_reflect_ftz=False,
         )
@@ -107,8 +122,10 @@ def split_sigmoid_sum(logits: torch.Tensor, num_experts: int) -> torch.Tensor:
         torch.add(
             logits[:, :num_experts].sigmoid(),
             logits[:, num_experts:].sigmoid(),
-            out=out,
+            out=out[:, :num_experts],
         )
+        if multimodal_mask is not None:
+            out[:, num_experts].copy_(multimodal_mask)
     return out
 
 
@@ -120,6 +137,7 @@ _FP32_LOWEST = tl.constexpr(torch.finfo(torch.float32).min)
 def _ernie5_5_routing_kernel(
     scores_ptr,
     bias_ptr,
+    multimodal_bias_ptr,
     scale_ptr,
     pad_ptr,
     weights_ptr,
@@ -130,12 +148,23 @@ def _ernie5_5_routing_kernel(
     TOPK_PAD: tl.constexpr,
     RENORM: tl.constexpr,
     HAS_PAD: tl.constexpr,
+    HAS_MULTIMODAL_BIAS: tl.constexpr,
+    HAS_PASS_BIASES: tl.constexpr,
 ):
     row = tl.program_id(0)
     offs = tl.arange(0, E)
     kofs = tl.arange(0, TOPK_PAD)
     scores = tl.load(scores_ptr + row * stride + offs)
-    sel = scores + tl.load(bias_ptr + offs)
+    bias_offset = offs
+    if HAS_PASS_BIASES:
+        pass_index = tl.load(scores_ptr + row * stride + E + HAS_MULTIMODAL_BIAS)
+        bias_offset += pass_index.to(tl.int32) * E
+    bias = tl.load(bias_ptr + bias_offset)
+    if HAS_MULTIMODAL_BIAS:
+        is_multimodal = tl.load(scores_ptr + row * stride + E) != 0
+        multimodal_bias = tl.load(multimodal_bias_ptr + bias_offset)
+        bias = tl.where(is_multimodal, multimodal_bias, bias)
+    sel = scores + bias
     # NaN never satisfies ``sel == best`` and all -inf rows tie, so clamp
     # non-finite selection scores to the lowest finite float: the TOPK loop
     # then always picks a fresh, in-range expert.
@@ -151,19 +180,22 @@ def _ernie5_5_routing_kernel(
         vals = tl.where(kofs == k, best, vals)
         weights = tl.where(kofs == k, tl.sum(tl.where(hit, scores, 0.0), 0), weights)
         sel = tl.where(hit, float("-inf"), sel)
-    # Reorder to torch.topk(sorted=False) slots: experts above the k-th value
-    # by index, then those equal to it by index.
     kmask = kofs < TOPK
-    above = kmask & (vals > best)
-    key = tl.where(above, ids, ids + E)
-    slot = tl.sum((key[None, :] < key[:, None]).to(tl.int32), 1)
-    move = slot[None, :] == kofs[:, None]
-    ids = tl.sum(tl.where(move, ids[None, :], 0), 1)
-    weights = tl.sum(tl.where(move, weights[None, :], 0.0), 1)
+    if not HAS_PASS_BIASES:
+        # Keep the existing slot order for non-loop routing. The SGLang
+        # loop router emits descending scores and breaks ties by expert ID.
+        above = kmask & (vals > best)
+        key = tl.where(above, ids, ids + E)
+        slot = tl.sum((key[None, :] < key[:, None]).to(tl.int32), 1)
+        move = slot[None, :] == kofs[:, None]
+        ids = tl.sum(tl.where(move, ids[None, :], 0), 1)
+        weights = tl.sum(tl.where(move, weights[None, :], 0.0), 1)
     if RENORM:
-        # tl.sum's tree over the zero-padded slots adds in the same order as
-        # torch's sum(-1); `/` would be approximate, torch divides with IEEE.
-        total = tl.maximum(tl.sum(weights, 0), 1e-20)
+        total = tl.sum(weights, 0)
+        if HAS_PASS_BIASES:
+            total = tl.where(total == 0, 1.0, total)
+        else:
+            total = tl.maximum(total, 1e-20)
         weights = tldevice.div_rn(weights, total)
     weights = weights * tl.load(scale_ptr + ids, mask=kmask, other=0.0)
     if HAS_PAD:
@@ -182,11 +214,21 @@ def _ernie5_5_routing_torch(
     bias: torch.Tensor,
     scale: torch.Tensor,
     is_padding: torch.Tensor | None = None,
+    *,
+    stable: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    ids = torch.topk(gating_output + bias, topk, dim=-1, sorted=False).indices
+    selection = gating_output + bias
+    if stable:
+        ids = selection.argsort(dim=-1, descending=True, stable=True)[:, :topk]
+    else:
+        ids = torch.topk(selection, topk, dim=-1, sorted=False).indices
     weights = gating_output.gather(1, ids)
     if renormalize:
-        weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-20)
+        total = weights.sum(-1, keepdim=True)
+        total = (
+            torch.where(total == 0, 1.0, total) if stable else total.clamp_min(1e-20)
+        )
+        weights = weights / total
     weights = weights * scale[ids]
     weights, ids = weights.float(), ids.int()
     if is_padding is not None:
@@ -214,6 +256,9 @@ def ernie5_5_routing(
     *,
     bias: torch.Tensor,
     scale: torch.Tensor,
+    multimodal_bias: torch.Tensor | None = None,
+    pass_biases: nn.ParameterList | None = None,
+    multimodal_pass_biases: nn.ParameterList | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Bias-corrected top-k over pre-reduced split-feature sigmoid scores.
 
@@ -221,16 +266,43 @@ def ernie5_5_routing(
     scores are renormalized and multiplied by the learnable per-expert scale,
     indexed by logical expert id. CUDA graph padding rows get id -1 and
     weight 0. Runs as one Triton kernel when it can.
+
+    With a multimodal bias, the scores are followed by a per-token mask that
+    selects the top-k bias. Layers with pass biases also append a pass index.
     """
+    has_pass_biases = pass_biases is not None
+    has_multimodal_bias = multimodal_bias is not None
+    if pass_biases is not None:
+        bias = torch.stack([bias, *pass_biases])
+        if multimodal_bias is not None:
+            assert multimodal_pass_biases is not None
+            multimodal_bias = torch.stack([multimodal_bias, *multimodal_pass_biases])
+
     num_tokens, num_experts = gating_output.shape
+    num_experts -= int(has_multimodal_bias) + int(has_pass_biases)
     is_padding = _padding_mask(num_tokens)
     if (
-        gating_output.dtype != torch.float32
+        not gating_output.is_cuda
+        or gating_output.dtype != torch.float32
         or gating_output.stride(1) != 1
         or triton.next_power_of_2(num_experts) != num_experts
     ):
+        if has_pass_biases:
+            pass_index = gating_output[:, -1].long()
+            bias = bias[pass_index]
+            if multimodal_bias is not None:
+                multimodal_bias = multimodal_bias[pass_index]
+        if multimodal_bias is not None:
+            is_multimodal = gating_output[:, num_experts : num_experts + 1] != 0
+            bias = torch.where(is_multimodal, multimodal_bias, bias)
         return _ernie5_5_routing_torch(
-            gating_output, topk, renormalize, bias, scale, is_padding
+            gating_output[:, :num_experts],
+            topk,
+            renormalize,
+            bias,
+            scale,
+            is_padding,
+            stable=has_pass_biases,
         )
     weights = torch.empty(
         (num_tokens, topk), dtype=torch.float32, device=gating_output.device
@@ -242,6 +314,7 @@ def ernie5_5_routing(
         _ernie5_5_routing_kernel[(num_tokens,)](
             gating_output,
             bias,
+            multimodal_bias if multimodal_bias is not None else bias,
             scale,
             is_padding if is_padding is not None else ids,
             weights,
@@ -252,6 +325,8 @@ def ernie5_5_routing(
             TOPK_PAD=triton.next_power_of_2(topk),
             RENORM=renormalize,
             HAS_PAD=is_padding is not None,
+            HAS_MULTIMODAL_BIAS=has_multimodal_bias,
+            HAS_PASS_BIASES=has_pass_biases,
             enable_reflect_ftz=False,
             # One warp per row, about 2x faster at 8K tokens than 4 warps.
             num_warps=1,
@@ -287,6 +362,8 @@ class Ernie5_5MoE(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         aux_stream: torch.cuda.Stream | None = None,
+        use_multimodal_router_bias: bool = False,
+        num_router_passes: int = 1,
     ):
         super().__init__()
         if not getattr(config, "moe_split_feature_routing", False):
@@ -297,6 +374,13 @@ class Ernie5_5MoE(nn.Module):
             raise NotImplementedError("ERNIE 5.5 MoE only supports one expert group.")
         if getattr(config, "scoring_func", "sigmoid") != "sigmoid":
             raise NotImplementedError("ERNIE 5.5 MoE only supports sigmoid scoring.")
+        if (
+            use_multimodal_router_bias
+            and getattr(config, "topk_method", None) != "noaux_tc"
+        ):
+            raise ValueError(
+                "The multimodal router bias requires topk_method='noaux_tc'."
+            )
 
         parallel_config = get_current_vllm_config().parallel_config
         # EPLB remaps ids after routing; bias and scale stay indexed by logical id.
@@ -332,6 +416,35 @@ class Ernie5_5MoE(nn.Module):
         self.e_score_correction_bias = nn.Parameter(
             torch.zeros(num_experts, dtype=torch.float32), requires_grad=False
         )
+        self.multimodal_e_score_correction_bias = (
+            nn.Parameter(
+                torch.zeros_like(self.e_score_correction_bias), requires_grad=False
+            )
+            if use_multimodal_router_bias
+            else None
+        )
+
+        self.pass_biases = None
+        self.multimodal_pass_biases = None
+        if num_router_passes > 1:
+            if getattr(config, "topk_method", None) != "noaux_tc":
+                raise ValueError(
+                    "Per-pass router bias requires topk_method='noaux_tc'."
+                )
+            self.pass_biases = nn.ParameterList(
+                nn.Parameter(
+                    torch.zeros_like(self.e_score_correction_bias), requires_grad=False
+                )
+                for _ in range(1, num_router_passes)
+            )
+            if use_multimodal_router_bias:
+                self.multimodal_pass_biases = nn.ParameterList(
+                    nn.Parameter(
+                        torch.zeros_like(self.e_score_correction_bias),
+                        requires_grad=False,
+                    )
+                    for _ in range(1, num_router_passes)
+                )
 
         self.shared_experts = Ernie5_5MLP(
             config,
@@ -372,6 +485,9 @@ class Ernie5_5MoE(nn.Module):
                 ernie5_5_routing,
                 bias=self.e_score_correction_bias,
                 scale=self.gate.routed_scaling_factor_param,
+                multimodal_bias=self.multimodal_e_score_correction_bias,
+                pass_biases=self.pass_biases,
+                multimodal_pass_biases=self.multimodal_pass_biases,
             ),
             router_logits_dtype=torch.float32,
             enable_eplb=self.enable_eplb,
@@ -386,10 +502,28 @@ class Ernie5_5MoE(nn.Module):
         self.aux_stream = aux_stream
         self.events = [torch.cuda.Event(), torch.cuda.Event()]
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        multimodal_mask: torch.Tensor | None = None,
+        pass_index: int = 0,
+    ) -> torch.Tensor:
         def route() -> torch.Tensor:
             logits, _ = self.gate(hidden_states)
-            return split_sigmoid_sum(logits, self.n_routed_experts)
+            mask = None
+            if self.multimodal_e_score_correction_bias is not None:
+                if multimodal_mask is None:
+                    raise ValueError(
+                        "The multimodal router bias requires a token mask."
+                    )
+                # The router can run after DP dispatch, so carry the mask with scores.
+                mask = multimodal_mask
+            scores = split_sigmoid_sum(logits, self.n_routed_experts, mask)
+            if self.pass_biases is not None:
+                scores = torch.cat(
+                    (scores, scores.new_full((scores.shape[0], 1), pass_index)), dim=-1
+                )
+            return scores
 
         aux_stream = self.aux_stream
         if hidden_states.shape[0] > envs.VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD:
