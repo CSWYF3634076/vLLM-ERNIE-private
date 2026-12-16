@@ -427,10 +427,10 @@ class Ernie5_5HCAAttentionMixin:
     """Adds the ERNIE 5 gate and VHA to an HCA attention class."""
 
     def __init__(self, vllm_config: VllmConfig, prefix: str, **kwargs) -> None:
-        _check_attn_tp(vllm_config.model_config.hf_config)
+        config = vllm_config.model_config.hf_config
+        _check_attn_tp(config)
         super().__init__(vllm_config, prefix, **kwargs)  # type: ignore[call-arg]
-        # wo_a stays FP8 only for 128x128 block-FP8 checkpoints.
-        if not keeps_fp8_wo_a(vllm_config.quant_config):
+        if not keeps_fp8_wo_a(vllm_config.quant_config, config):
             self.wo_a = ColumnParallelLinear(
                 self.wo_a.input_size,
                 self.wo_a.output_size,

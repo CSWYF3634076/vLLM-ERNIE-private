@@ -116,6 +116,68 @@ def test_dspark_markov_embedding_layout(transposed):
     torch.testing.assert_close(mapped_weight, expected)
 
 
+@pytest.mark.parametrize("draft_expert_dtype", ["mxfp4", "fp8"])
+def test_dspark_uses_draft_expert_dtype(monkeypatch, draft_expert_dtype):
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    from vllm_ernie.models.ernie5_5.nvidia import dspark
+
+    mxfp4 = draft_expert_dtype == "mxfp4"
+    target = SimpleNamespace(
+        hf_config=_bundling_config(expert_dtype="fp8" if mxfp4 else "mxfp4")
+    )
+    draft_hf_config = _bundling_config(
+        quantization_config={"expert_dtype": draft_expert_dtype}
+    )
+    quant_config = Fp8Config(True, "dynamic", weight_block_size=[128, 128])
+    config = SimpleNamespace(
+        model_config=target,
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=draft_hf_config)
+        ),
+        quant_config=quant_config,
+    )
+
+    def build_model(*, vllm_config, prefix):
+        assert vllm_config.model_config is target
+        assert vllm_config.quant_config.store_dtype == ("mxfp4" if mxfp4 else None)
+        return nn.Module()
+
+    monkeypatch.setattr(dspark, "Ernie5_5DSparkModel", build_model)
+    monkeypatch.setattr(dspark, "Ernie5_5ParallelLMHead", lambda *a, **kw: nn.Module())
+    monkeypatch.setattr(dspark, "LogitsProcessor", lambda *a, **kw: nn.Module())
+    monkeypatch.setattr(dspark, "patch_dspark_sample_logits", lambda: None)
+    draft = dspark.Ernie5_5DSparkForCausalLM(vllm_config=config)
+    assert draft.mxfp4_experts is mxfp4
+
+
+def test_bundled_dspark_maps_kv_weight_and_scale_to_both_projections():
+    from vllm_ernie.models.ernie5_5.nvidia.dspark import (
+        Ernie5_5DSparkForCausalLM,
+        _unbundle_dspark_weights,
+    )
+
+    for leaf in ("weight", "weight_scale_inv"):
+        weight = torch.ones(1, 1)
+        weights = [
+            (
+                f"model.layers.2.self_attn.linear_kv_proj.{leaf}",
+                torch.zeros_like(weight),
+            ),
+            (f"model.mtp.2.self_attn.linear_kv_proj.{leaf}", weight),
+        ]
+        [(context_name, context), (attn_name, attn)] = (
+            Ernie5_5DSparkForCausalLM._map_weights(
+                _fake_draft(), _unbundle_dspark_weights(weights)
+            )
+        )
+        assert context_name == f"model.context_wkv_proj.{leaf}"
+        assert attn_name == f"model.layers.2.attn.fused_wqa_wkv.{leaf}"
+        assert context.shard_id == 2 and attn.shard_id == 1
+        torch.testing.assert_close(context, weight)
+        torch.testing.assert_close(attn, weight)
+
+
 def _map_names(names: list[str], bundled: bool) -> list[str]:
     from vllm_ernie.models.ernie5_5.nvidia.dspark import (
         Ernie5_5DSparkForCausalLM,

@@ -24,6 +24,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 
+from vllm_ernie.models.ernie5_5.config import Ernie5_5Config, Ernie5_5FlashConfig
+
 logger = init_logger(__name__)
 
 
@@ -88,9 +90,14 @@ def to_mxfp8_weight_scale(scale: torch.Tensor) -> torch.Tensor:
     return (bits >> 23).to(torch.uint8).repeat_interleave(MXFP8_BLOCK_SIZE, dim=0)
 
 
-def keeps_fp8_wo_a(quant_config: QuantizationConfig | None) -> bool:
-    """Whether HCA ``wo_a`` stays block FP8 (not in ``ignored_layers``)."""
-    if type(quant_config) is not Fp8Config:
+def keeps_fp8_wo_a(
+    quant_config: QuantizationConfig | None, hf_config: Ernie5_5Config
+) -> bool:
+    """Whether HCA ``wo_a`` is stored as block FP8 in this checkpoint."""
+    # Omni keeps the grouped projection in BF16 in both target and draft.
+    if type(quant_config) is not Fp8Config or isinstance(
+        hf_config, Ernie5_5FlashConfig
+    ):
         return False
     ignored = quant_config.ignored_layers or []
     return not any(n.endswith(("linear_o_group_proj", ".attn.wo_a")) for n in ignored)
@@ -111,7 +118,9 @@ def fp8_block_size(vllm_config: VllmConfig) -> list[int]:
     return getattr(vllm_config.quant_config, "weight_block_size", None) or [128, 128]
 
 
-def use_ernie5_5_mxfp4_experts(vllm_config: VllmConfig) -> bool:
+def use_ernie5_5_mxfp4_experts(
+    vllm_config: VllmConfig, *, hf_config: Ernie5_5Config | None = None
+) -> bool:
     """Mark MXFP4 routed experts (`expert_dtype: mxfp4`); returns whether set.
 
     vLLM's `Fp8Config` returns `Mxfp4MoEMethod` for the routed experts once
@@ -121,7 +130,8 @@ def use_ernie5_5_mxfp4_experts(vllm_config: VllmConfig) -> bool:
     if type(quant_config) is not Fp8Config:
         return False
     # Top level as in DeepSeek V4, or inside `quantization_config`.
-    hf_config = vllm_config.model_config.hf_config
+    if hf_config is None:
+        hf_config = vllm_config.model_config.hf_config
     hf_quant_cfg = getattr(hf_config, "quantization_config", None) or {}
     expert_dtype = hf_quant_cfg.get(
         "expert_dtype", getattr(hf_config, "expert_dtype", None)

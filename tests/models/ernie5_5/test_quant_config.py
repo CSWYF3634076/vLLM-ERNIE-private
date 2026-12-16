@@ -10,6 +10,8 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 )
 from vllm.platforms import current_platform
 
+from vllm_ernie.models.ernie5_5.config import Ernie5_5Config, Ernie5_5FlashConfig
+
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="ERNIE 5.5 requires CUDA"
 )
@@ -76,8 +78,27 @@ def _fp8_config(ignored=None):
 def test_keeps_fp8_wo_a(ignored, expected):
     from vllm_ernie.models.ernie5_5.nvidia.quant_config import keeps_fp8_wo_a
 
-    assert keeps_fp8_wo_a(_fp8_config(ignored)) is expected
-    assert not keeps_fp8_wo_a(None)
+    config = Ernie5_5Config()
+    assert keeps_fp8_wo_a(_fp8_config(ignored), config) is expected
+    assert not keeps_fp8_wo_a(None, config)
+
+
+@pytest.mark.parametrize("expert_dtype", [None, "mxfp4"])
+def test_omni_block_fp8_keeps_grouped_projection_bf16(expert_dtype):
+    from vllm_ernie.models.ernie5_5.nvidia.quant_config import keeps_fp8_wo_a
+
+    config = Ernie5_5FlashConfig(
+        encoder_config={},
+        text_config={
+            "dspark_target_layer_ids": [40, 41, 42],
+            "dspark_noise_token_id": 1024,
+        },
+    )
+    quant_config = _fp8_config()
+    quant_config.store_dtype = expert_dtype
+    assert not keeps_fp8_wo_a(quant_config, config)
+    config.to_bundled_dspark_draft()
+    assert not keeps_fp8_wo_a(quant_config, config)
 
 
 def test_dequantize_block_fp8_is_exact():

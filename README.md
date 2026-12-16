@@ -21,7 +21,7 @@ the released vLLM **0.32.0** wheel, unmodified, on NVIDIA GPUs only.
 |---|---|---|
 | ERNIE-5.5-Flash-Base | [FP8](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base) / [BF16](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base-BF16) | Base model, completions, ECHO |
 | ERNIE-5.5-Flash-Preview | [FP4](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) / [FP8](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-FP8) / [BF16](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-BF16) | Chat, reasoning, tool calling, DSpark |
-| ERNIE-5.5-Flash | BF16 release checkpoint | Text, image, audio, and video input with text generation |
+| ERNIE-5.5-Flash | BF16 / W4A8 / W8A8 | Text, image, audio, and video input with text generation |
 
 Set `VLLM_USE_MODELSCOPE=True` to download from
 [ModelScope](https://www.modelscope.cn/models/baidu/ERNIE-5.5-Flash-Base); the
@@ -111,6 +111,18 @@ five proposals per verification step, add
 and include `6,12,24,48` in `cudagraph_capture_sizes`. The decoder uses
 breakable CUDA graphs for prefill within the configured capture sizes and full
 CUDA graphs for decode and verification.
+
+The merged `step_10000-w8a8-dspark` and `step_10000-w4a8-dspark` checkpoints
+carry their quantization settings and the DSpark draft in the same directory.
+Set `ERNIE_FLASH_MODEL_PATH` to the checkpoint directory and use the command
+above with the DSpark and capture settings. vLLM uses the checkpoint's 128×128
+block FP8 settings. W4A8 uses packed MXFP4 for routed expert weights in the
+decoder and draft. The multimodal encoder and HCA grouped output projection
+are BF16 in both exports. On Blackwell, pass `--moe-backend deep_gemm` for
+W4A8 to use the DeepGEMM MXFP4 path. The auto-selected FlashInfer TRT-LLM
+backend can require downloading GEMM cubins on first use.
+Set `VLLM_DEEP_GEMM_WARMUP=skip` to skip bulk FP8 kernel precompilation at
+startup. The kernels can still compile on first use.
 
 ### ERNIE-5.5-Flash-Preview and Base text checkpoints
 
