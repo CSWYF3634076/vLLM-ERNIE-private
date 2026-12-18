@@ -21,6 +21,7 @@ the released vLLM **0.32.0** wheel, unmodified, on NVIDIA GPUs only.
 |---|---|---|
 | ERNIE-5.5-Flash-Base | [FP8](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base) / [BF16](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base-BF16) | Base model, completions, ECHO |
 | ERNIE-5.5-Flash-Preview | [FP4](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) / [FP8](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-FP8) / [BF16](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-BF16) | Chat, reasoning, tool calling, DSpark |
+| ERNIE-5.5-Flash | BF16 / FP8 / FP4 | Text, image, audio, and video input with text generation |
 
 Set `VLLM_USE_MODELSCOPE=True` to download from
 [ModelScope](https://www.modelscope.cn/models/baidu/ERNIE-5.5-Flash-Base); the
@@ -68,6 +69,24 @@ is not installed in the environment that runs `vllm`, or `VLLM_PLUGINS` is set
 and does not include `ernie`.
 
 ## Serve
+
+### ERNIE-5.5-Flash
+
+
+```bash
+VLLM_USE_BREAKABLE_CUDAGRAPH=1 vllm serve  baidu/ERNIE-5.5-Flash \
+    --trust-remote-code \
+    --reasoning-parser ernie5 --tool-call-parser ernie5 --enable-auto-tool-choice \
+    --data-parallel-size 4 --enable-expert-parallel --enable-ep-weight-filter \
+    --kv-cache-dtype fp8 \
+    --attention-config '{"indexer_kv_dtype":"mxfp4"}' \
+    --max-model-len 262144 --max-num-seqs 128 \
+    --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}' \
+    --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256,384,512,640,768,896,1024]}'
+```
+
+
+### ERNIE-5.5-Flash-Preview and Base text checkpoints
 
 Attention runs data parallel and the MoE expert parallel
 (`--data-parallel-size N --enable-expert-parallel`); attention tensor

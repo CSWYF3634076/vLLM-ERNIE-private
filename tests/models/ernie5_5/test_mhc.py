@@ -15,6 +15,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def cuda_device():
+    with torch.device("cuda"):
+        yield
+
+
 def _mhc_pre_ref(residual, fn, hc_scale, hc_base, rms_eps, pre_eps, sk_eps, alpha, n):
     """``mhc_pre_torch`` with the ERNIE RMS factor ``1 / (sqrt(mean) + eps)``."""
     num_tokens, hc_mult, hidden_size = residual.shape
@@ -35,7 +41,7 @@ def _mhc_pre_ref(residual, fn, hc_scale, hc_base, rms_eps, pre_eps, sk_eps, alph
 
 @pytest.mark.parametrize("num_tokens", [1, 8, 128])
 @pytest.mark.parametrize("entry", ["pre", "broadcast", "fused"])
-def test_mhc_pre_rms_eps_outside_sqrt(num_tokens, entry):
+def test_mhc_pre_rms_eps_outside_sqrt(num_tokens, entry, cuda_device):
     """The plugin ops use ``1 / (sqrt(mean) + eps)``; a large eps separates it
     from vLLM's ``rsqrt(mean + eps)``."""
     from vllm_ernie.models.ernie5_5.mhc import (
@@ -44,7 +50,6 @@ def test_mhc_pre_rms_eps_outside_sqrt(num_tokens, entry):
         mhc_pre_tilelang,
     )
 
-    torch.set_default_device("cuda")
     set_random_seed(0)
     hidden_size, hc_mult = 4096, 4
     hc_mult3 = 2 * hc_mult + hc_mult * hc_mult

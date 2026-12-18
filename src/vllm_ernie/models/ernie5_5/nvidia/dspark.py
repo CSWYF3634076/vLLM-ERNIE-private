@@ -223,7 +223,10 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
         super().__init__()
         assert vllm_config.speculative_config is not None
         self.config = vllm_config.speculative_config.draft_model_config.hf_config
-        self.mxfp4_experts = use_ernie5_5_mxfp4_experts(vllm_config)
+        # vLLM retains the target's model config for decoder layer offsets.
+        self.mxfp4_experts = use_ernie5_5_mxfp4_experts(
+            vllm_config, hf_config=self.config
+        )
         self.model = Ernie5_5DSparkModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -303,8 +306,11 @@ class Ernie5_5DSparkForCausalLM(nn.Module):
                 yield name, loaded_weight
                 continue
             if name == "model.markov_head.markov_w1.weight":
-                # Stored as [rank, vocab]; nn.Embedding wants [vocab, rank].
-                yield name, loaded_weight.t()
+                # Older exports use [rank, vocab]; the embedding uses [vocab, rank].
+                shape = self.model.markov_head.markov_w1.weight.shape
+                if loaded_weight.shape != shape and loaded_weight.shape == shape[::-1]:
+                    loaded_weight = loaded_weight.t()
+                yield name, loaded_weight
                 continue
             if ".self_attn.linear_kv_proj." in name:
                 # Each stage's context KV comes from the shared projection;

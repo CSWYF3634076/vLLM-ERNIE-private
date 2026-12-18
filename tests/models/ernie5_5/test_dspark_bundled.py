@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 
 from vllm_ernie.models.ernie5_5.config import Ernie5_5Config
 from vllm_ernie.models.ernie5_5.patches import _default_bundled_dspark_tokens
@@ -51,9 +52,130 @@ def test_bundled_dspark_tokens_default_to_block_size(method, model, tokens, expe
     assert spec.num_speculative_tokens == expected
 
 
+def test_multimodal_dspark_sets_aux_layers_outside_decoder_loop():
+    from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+        set_eagle3_aux_hidden_state_layers,
+    )
+
+    from vllm_ernie.models.ernie5_5.nvidia.model import (
+        Ernie5_5ForCausalLM,
+        Ernie5_5Model,
+    )
+    from vllm_ernie.models.ernie5_5.nvidia.vl_model import (
+        Ernie5_5FlashForConditionalGeneration,
+    )
+
+    model = Ernie5_5FlashForConditionalGeneration.__new__(
+        Ernie5_5FlashForConditionalGeneration
+    )
+    nn.Module.__init__(model)
+    decoder = Ernie5_5ForCausalLM.__new__(Ernie5_5ForCausalLM)
+    nn.Module.__init__(decoder)
+    decoder.config = SimpleNamespace(num_hidden_layers=43)
+    decoder.model = Ernie5_5Model.__new__(Ernie5_5Model)
+    nn.Module.__init__(decoder.model)
+    decoder.model.loop_range = range(8, 29)
+    model.language_model = decoder
+    draft_config = SimpleNamespace(dspark_target_layer_ids=[40, 41, 42])
+    spec = SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=draft_config))
+
+    set_eagle3_aux_hidden_state_layers(model, spec)
+    assert decoder.model.aux_hidden_state_layers == (41, 42, 43)
+
+    draft_config.dspark_target_layer_ids = [14, 41, 42]
+    with pytest.raises(ValueError, match="outside the decoder loop"):
+        set_eagle3_aux_hidden_state_layers(model, spec)
+
+
 def _index_names(ckpt: str) -> list[str]:
     with open(os.path.join(ckpt, "model.safetensors.index.json")) as f:
         return list(json.load(f)["weight_map"])
+
+
+def _fake_draft():
+    return SimpleNamespace(
+        model=SimpleNamespace(
+            confidence_head=object(),
+            markov_head=SimpleNamespace(markov_w1=nn.Embedding(4, 2)),
+        )
+    )
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_dspark_markov_embedding_layout(transposed):
+    from vllm_ernie.models.ernie5_5.nvidia.dspark import Ernie5_5DSparkForCausalLM
+
+    name = "model.markov_head.markov_w1.weight"
+    expected = torch.arange(8).view(4, 2)
+    weight = expected.T if transposed else expected
+
+    [(mapped_name, mapped_weight)] = Ernie5_5DSparkForCausalLM._map_weights(
+        _fake_draft(), [(name, weight)]
+    )
+    assert mapped_name == name
+    torch.testing.assert_close(mapped_weight, expected)
+
+
+@pytest.mark.parametrize("draft_expert_dtype", ["mxfp4", "fp8"])
+def test_dspark_uses_draft_expert_dtype(monkeypatch, draft_expert_dtype):
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    from vllm_ernie.models.ernie5_5.nvidia import dspark
+
+    mxfp4 = draft_expert_dtype == "mxfp4"
+    target = SimpleNamespace(
+        hf_config=_bundling_config(expert_dtype="fp8" if mxfp4 else "mxfp4")
+    )
+    draft_hf_config = _bundling_config(
+        quantization_config={"expert_dtype": draft_expert_dtype}
+    )
+    quant_config = Fp8Config(True, "dynamic", weight_block_size=[128, 128])
+    config = SimpleNamespace(
+        model_config=target,
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=draft_hf_config)
+        ),
+        quant_config=quant_config,
+    )
+
+    def build_model(*, vllm_config, prefix):
+        assert vllm_config.model_config is target
+        assert vllm_config.quant_config.store_dtype == ("mxfp4" if mxfp4 else None)
+        return nn.Module()
+
+    monkeypatch.setattr(dspark, "Ernie5_5DSparkModel", build_model)
+    monkeypatch.setattr(dspark, "Ernie5_5ParallelLMHead", lambda *a, **kw: nn.Module())
+    monkeypatch.setattr(dspark, "LogitsProcessor", lambda *a, **kw: nn.Module())
+    monkeypatch.setattr(dspark, "patch_dspark_sample_logits", lambda: None)
+    draft = dspark.Ernie5_5DSparkForCausalLM(vllm_config=config)
+    assert draft.mxfp4_experts is mxfp4
+
+
+def test_bundled_dspark_maps_kv_weight_and_scale_to_both_projections():
+    from vllm_ernie.models.ernie5_5.nvidia.dspark import (
+        Ernie5_5DSparkForCausalLM,
+        _unbundle_dspark_weights,
+    )
+
+    for leaf in ("weight", "weight_scale_inv"):
+        weight = torch.ones(1, 1)
+        weights = [
+            (
+                f"model.layers.2.self_attn.linear_kv_proj.{leaf}",
+                torch.zeros_like(weight),
+            ),
+            (f"model.mtp.2.self_attn.linear_kv_proj.{leaf}", weight),
+        ]
+        [(context_name, context), (attn_name, attn)] = (
+            Ernie5_5DSparkForCausalLM._map_weights(
+                _fake_draft(), _unbundle_dspark_weights(weights)
+            )
+        )
+        assert context_name == f"model.context_wkv_proj.{leaf}"
+        assert attn_name == f"model.layers.2.attn.fused_wqa_wkv.{leaf}"
+        assert context.shard_id == 2 and attn.shard_id == 1
+        torch.testing.assert_close(context, weight)
+        torch.testing.assert_close(attn, weight)
 
 
 def _map_names(names: list[str], bundled: bool) -> list[str]:
@@ -62,11 +184,12 @@ def _map_names(names: list[str], bundled: bool) -> list[str]:
         _unbundle_dspark_weights,
     )
 
-    fake = SimpleNamespace(model=SimpleNamespace(confidence_head=object()))
     weights = ((n, torch.empty(1, 1)) for n in names)
     if bundled:
         weights = _unbundle_dspark_weights(weights)
-    return [n for n, _ in Ernie5_5DSparkForCausalLM._map_weights(fake, weights)]
+    return [
+        n for n, _ in Ernie5_5DSparkForCausalLM._map_weights(_fake_draft(), weights)
+    ]
 
 
 def _shape(name: str) -> str:

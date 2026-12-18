@@ -4,7 +4,6 @@
 
 import typing
 from collections.abc import Callable, Iterable
-from itertools import islice
 
 import torch
 from torch import nn
@@ -47,7 +46,7 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 
-from vllm_ernie.models.ernie5_5.config import Ernie5_5Config
+from vllm_ernie.models.ernie5_5.config import Ernie5_5Config, Ernie5_5FlashConfig
 from vllm_ernie.models.ernie5_5.mhc import (
     mhc_fused_post_pre_tilelang,
     mhc_pre_broadcast_tilelang,
@@ -60,6 +59,7 @@ from .attention import (
     select_ernie5_5_hca_cls,
     setup_fused_topk,
 )
+from .decoder_loop import LoopFusion, make_pass_attention
 from .flashindexer import (
     FLASHINDEXER_WEIGHTS_SUBFOLDER,
     assert_flashindexer_params_loaded,
@@ -167,6 +167,8 @@ class Ernie5_5DecoderLayer(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         swa_topk_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
+        use_multimodal_router_bias: bool = False,
+        num_router_passes: int = 1,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -203,6 +205,8 @@ class Ernie5_5DecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.ffn",
                 aux_stream=aux_stream_list[0] if aux_stream_list else None,
+                use_multimodal_router_bias=use_multimodal_router_bias,
+                num_router_passes=num_router_passes,
             )
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -285,6 +289,11 @@ class Ernie5_5DecoderLayer(nn.Module):
         post_mix: torch.Tensor | None = None,
         res_mix: torch.Tensor | None = None,
         residual: torch.Tensor | None = None,
+        multimodal_mask: torch.Tensor | None = None,
+        pass_attention: nn.Module | None = None,
+        pass_index: int = 0,
+        loop_latent: list[torch.Tensor] | None = None,
+        lowrank_weights: tuple[torch.Tensor, ...] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         norm_kwargs = dict(
             norm_weight=self.attn_norm.weight.data,
@@ -317,7 +326,13 @@ class Ernie5_5DecoderLayer(nn.Module):
                 **norm_kwargs,
             )
 
-        x = self.attn(positions, x, None)
+        attention = self.attn if pass_attention is None else pass_attention
+        if loop_latent is None:
+            x = attention(positions, x, None)
+        else:
+            x = attention(
+                positions, x, loop_latent=loop_latent, lowrank_weights=lowrank_weights
+            )
 
         residual, post_mix, res_mix, x = mhc_fused_post_pre_tilelang(
             x,
@@ -330,7 +345,10 @@ class Ernie5_5DecoderLayer(nn.Module):
             norm_weight=self.ffn_norm.weight.data,
             norm_eps=self.ffn_norm.variance_epsilon,
         )
-        x = self.ffn(x)
+        if isinstance(self.ffn, Ernie5_5MoE):
+            x = self.ffn(x, multimodal_mask, pass_index)
+        else:
+            x = self.ffn(x)
         return x, residual, post_mix, res_mix
 
 
@@ -339,6 +357,26 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
         super().__init__()
         config = vllm_config.model_config.hf_config
         self.config = config
+        self.loop_range = config.decoder_loop_range()
+        self.loop_iterations = int(config.loop_num_iterations) if self.loop_range else 1
+        lowrank_offsets = config.decoder_lowrank_offsets(self.loop_range)
+        self.lowrank_layers = {self.loop_range.start + off for off in lowrank_offsets}
+        if self.lowrank_layers and (
+            vllm_config.parallel_config.decode_context_parallel_size != 1
+            or vllm_config.parallel_config.prefill_context_parallel_size != 1
+            or vllm_config.attention_config.hisparse_config is not None
+            or vllm_config.kv_transfer_config is not None
+        ):
+            raise NotImplementedError("Lowrank KV reuse requires local paged KV caches")
+        if self.loop_range and vllm_config.parallel_config.pipeline_parallel_size != 1:
+            raise NotImplementedError(
+                "Decoder looping requires pipeline_parallel_size=1"
+            )
+        spec_config = vllm_config.speculative_config
+        if self.loop_range and spec_config is not None and not spec_config.use_dspark():
+            raise NotImplementedError(
+                "Decoder looping supports only DSpark speculative decoding"
+            )
         self.mxfp8 = use_ernie5_5_mxfp8(vllm_config)
         self.mxfp4_experts = use_ernie5_5_mxfp4_experts(vllm_config)
         self.fp8_block = fp8_block_size(vllm_config)
@@ -346,6 +384,12 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
         self.hc_mult = config.hc_mult
         self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
+        self.latent_sentinel_token_id = (
+            config.latent_sentinel_token_id
+            if isinstance(config, Ernie5_5FlashConfig)
+            and getattr(config, "moe_multimodal_router_bias", False)
+            else None
+        )
         max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
 
         # One aux stream per non-default HCA input GEMM.
@@ -375,6 +419,13 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                 topk_indices_buffer=self.indexer_topk_buffer,
                 swa_topk_buffer=self.swa_topk_buffer,
                 aux_stream_list=aux_stream_list,
+                use_multimodal_router_bias=self.latent_sentinel_token_id is not None,
+                num_router_passes=(
+                    self.loop_iterations
+                    if extract_layer_index(prefix) in self.loop_range
+                    and getattr(config, "loop_separate_correction_bias", False)
+                    else 1
+                ),
             ),
             prefix=f"{prefix}.layers",
         )
@@ -386,6 +437,46 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                 if isinstance(layer.attn, Ernie5_5DSAAttention):
                     attach_flashindexer_gate(layer.attn.indexer)
 
+        self.layer_schedule = [
+            (idx, 0) for idx in range(self.start_layer, self.end_layer)
+        ]
+        if self.loop_range:
+            self.layer_schedule[self.loop_range.stop : self.loop_range.stop] = [
+                (idx, pass_index)
+                for pass_index in range(1, self.loop_iterations)
+                for idx in self.loop_range
+            ]
+        self.loop_pass_attention = nn.ModuleDict()
+        if self.loop_range:
+            self.loop_fusion = LoopFusion(config.hidden_size, self.rms_norm_eps)
+            for offset in lowrank_offsets:
+                attn = self.layers[self.loop_range.start + offset].attn
+                if (attn.kv_lora_rank, attn.qk_rope_head_dim) != (512, 64):
+                    raise NotImplementedError("Lowrank KV reuse requires 512+64 MLA")
+                if attn.mla_attn.kv_cache_dtype not in (
+                    "auto",
+                    "bfloat16",
+                    "fp8_ds_mla",
+                ):
+                    raise NotImplementedError(
+                        "Lowrank KV reuse requires BF16 or FP8 MLA cache"
+                    )
+                self.loop_fusion.add_lowrank_weights(offset, attn)
+            forward_context = vllm_config.compilation_config.static_forward_context
+            for pass_index in range(1, self.loop_iterations):
+                for offset, layer_id in enumerate(self.loop_range):
+                    kv_id = (
+                        config.num_hidden_layers
+                        + (pass_index - 1) * len(self.loop_range)
+                        + offset
+                    )
+                    self.loop_pass_attention[str(kv_id)] = make_pass_attention(
+                        self.layers[layer_id].attn,
+                        forward_context,
+                        f"{prefix}.loop_pass_attention.{kv_id}.attn",
+                        lowrank=layer_id in self.lowrank_layers,
+                    )
+
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, self.rms_norm_eps)
         else:
@@ -394,7 +485,6 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
         self.hc_head_base = fp32_param(self.hc_mult)
         self.hc_head_scale = fp32_param(1)
 
-        spec_config = vllm_config.speculative_config
         self._mtp_hidden_buffer: torch.Tensor | None = None
         if (
             get_pp_group().is_last_rank
@@ -423,41 +513,98 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
     ) -> IntermediateTensors:
-        return IntermediateTensors(
-            {
-                "hidden_states": torch.zeros(
-                    (batch_size, self.hc_mult, self.config.hidden_size),
-                    dtype=dtype,
-                    device=device,
-                ),
-            }
-        )
+        tensors = {
+            "hidden_states": torch.zeros(
+                (batch_size, self.hc_mult, self.config.hidden_size),
+                dtype=dtype,
+                device=device,
+            ),
+        }
+        if self.latent_sentinel_token_id is not None:
+            tensors["multimodal_mask"] = torch.zeros(
+                batch_size, dtype=torch.bool, device=device
+            )
+        return IntermediateTensors(tensors)
 
     def forward(
         self,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors | Ernie5_5AuxOutput:
+        multimodal_mask = None
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
+                assert input_ids is not None
                 hidden_states = self.embed_input_ids(input_ids)
+            if self.latent_sentinel_token_id is not None:
+                if input_ids is None:
+                    raise ValueError(
+                        "ERNIE-5.5-Flash requires input_ids alongside inputs_embeds."
+                    )
+                multimodal_mask = input_ids == self.latent_sentinel_token_id
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
+            if self.latent_sentinel_token_id is not None:
+                multimodal_mask = intermediate_tensors["multimodal_mask"]
 
         residual, post_mix, res_mix = None, None, None
         aux_hidden_states: list[torch.Tensor] = []
         aux_recon: torch.Tensor | None = None
-        for idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
-        ):
-            hidden_states, residual, post_mix, res_mix = layer(
-                hidden_states, positions, post_mix, res_mix, residual
+        loop_input = None
+        loop_latents: dict[int, list[torch.Tensor]] = {}
+        for idx, pass_index in self.layer_schedule:
+            if self.loop_range and idx == self.loop_range.start:
+                if residual is not None:
+                    hidden_states = mhc_post_tilelang(
+                        hidden_states, residual, post_mix, res_mix
+                    )
+                    residual, post_mix, res_mix = None, None, None
+                if pass_index == 0:
+                    if hidden_states.dim() == 2:
+                        hidden_states = (
+                            hidden_states.unsqueeze(1)
+                            .expand(-1, self.hc_mult, -1)
+                            .contiguous()
+                        )
+                    loop_input = hidden_states
+                else:
+                    assert loop_input is not None
+                    hidden_states = self.loop_fusion(hidden_states, loop_input)
+                    if pass_index == self.loop_iterations - 1:
+                        loop_input = None
+            pass_attention = None
+            if pass_index:
+                kv_id = (
+                    self.config.num_hidden_layers
+                    + (pass_index - 1) * len(self.loop_range)
+                    + idx
+                    - self.loop_range.start
+                )
+                pass_attention = self.loop_pass_attention[str(kv_id)]
+            loop_latent = None
+            lowrank_weights = None
+            if idx in self.lowrank_layers:
+                if pass_index == 0:
+                    loop_latent = loop_latents[idx] = []
+                else:
+                    loop_latent = loop_latents.pop(idx)
+                    lowrank_weights = pass_attention.loop_lowrank_weights
+            hidden_states, residual, post_mix, res_mix = self.layers[idx](
+                hidden_states,
+                positions,
+                post_mix,
+                res_mix,
+                residual,
+                multimodal_mask,
+                pass_attention,
+                pass_index,
+                loop_latent,
+                lowrank_weights,
             )
             if idx + 1 in self.aux_hidden_state_layers:
                 # DSpark drafts consume the stream-averaged mHC output.
@@ -475,7 +622,10 @@ class Ernie5_5Model(nn.Module, EagleModelMixin):
                 )
 
         if not get_pp_group().is_last_rank:
-            return IntermediateTensors({"hidden_states": hidden_states})
+            tensors = {"hidden_states": hidden_states}
+            if multimodal_mask is not None:
+                tensors["multimodal_mask"] = multimodal_mask
+            return IntermediateTensors(tensors)
 
         if self._mtp_hidden_buffer is not None:
             num_tokens = hidden_states.shape[0]
@@ -593,6 +743,15 @@ def load_ernie5_5_weights(
                     loaded_params.add(name_mapped)
                     break
             continue
+
+        for checkpoint_bias, param_list in (
+            ("e_score_correction_bias", "pass_biases"),
+            ("multimodal_e_score_correction_bias", "multimodal_pass_biases"),
+        ):
+            head, sep, index = name.rpartition(f".ffn.gate.{checkpoint_bias}_pass")
+            if sep and index.isdigit() and int(index) >= 2:
+                name = f"{head}.ffn.{param_list}.{int(index) - 2}"
+                break
 
         if name not in params_dict:
             head, _, leaf = name.rpartition(".")
@@ -818,9 +977,18 @@ class Ernie5_5ForCausalLM(
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if self.model.loop_range and any(
+            not 1 <= layer <= self.config.num_hidden_layers
+            or layer - 1 in self.model.loop_range
+            for layer in layers
+        ):
+            raise ValueError("DSpark capture layers must be outside the decoder loop")
+        super().set_aux_hidden_state_layers(layers)
+
     def forward(
         self,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
@@ -843,14 +1011,33 @@ class Ernie5_5ForCausalLM(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-        # Checked here: `AutoWeightsLoader` groups the stream by prefix, so the
-        # inner loader runs once per contiguous `model.*` run, not once in total.
+        if not getattr(self, "_nested_weight_loader", False):
+            self.validate_loaded_weights(loaded)
+        return loaded
+
+    def validate_loaded_weights(self, loaded: set[str]) -> None:
         assert_flashindexer_params_loaded(
             (n for n, _ in self.named_parameters()), loaded
         )
-        return loaded
+        if self.model.loop_range:
+            required = {
+                name
+                for name, _ in self.named_parameters()
+                if name.startswith("model.loop_fusion.")
+                or ".ffn.pass_biases." in name
+                or ".ffn.multimodal_pass_biases." in name
+            }
+            if missing := required - loaded:
+                raise ValueError(f"Missing decoder loop weights: {sorted(missing)}")
 
     def process_weights_after_loading(self) -> None:
+        for layer_id in self.model.lowrank_layers:
+            offset = layer_id - self.model.loop_range.start
+            kv_id = self.model.config.num_hidden_layers + offset
+            attention = self.model.loop_pass_attention[str(kv_id)]
+            attention.loop_lowrank_weights = self.model.loop_fusion.lowrank_weights(
+                offset, attention.loop_delta_cache.source
+            )
         fold_vha(self)
         self.model.finalize_mhc_broadcast_weights()
         setup_fused_topk(self)

@@ -7,6 +7,7 @@ registry resolves one of these architectures.
 """
 
 _MODEL_MODULE = "vllm_ernie.models.ernie5_5.nvidia"
+ERNIE_FLASH_ARCH = "Ernie5_5FlashForConditionalGeneration"
 
 ARCHITECTURES = {
     "Ernie5_5_MoeForCausalLM": "Ernie5_5ForCausalLM",
@@ -21,6 +22,10 @@ def register() -> None:
     for arch, cls_name in ARCHITECTURES.items():
         if arch not in ModelRegistry.get_supported_archs():
             ModelRegistry.register_model(arch, f"{_MODEL_MODULE}:{cls_name}")
+    if ERNIE_FLASH_ARCH not in ModelRegistry.get_supported_archs():
+        ModelRegistry.register_model(
+            ERNIE_FLASH_ARCH, f"{_MODEL_MODULE}.vl_model:{ERNIE_FLASH_ARCH}"
+        )
 
     from .patches import apply_patches
 
