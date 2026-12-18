@@ -21,7 +21,7 @@ the released vLLM **0.32.0** wheel, unmodified, on NVIDIA GPUs only.
 |---|---|---|
 | ERNIE-5.5-Flash-Base | [FP8](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base) / [BF16](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base-BF16) | Base model, completions, ECHO |
 | ERNIE-5.5-Flash-Preview | [FP4](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) / [FP8](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-FP8) / [BF16](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-BF16) | Chat, reasoning, tool calling, DSpark |
-| ERNIE-5.5-Flash | BF16 / W4A8 / W8A8 | Text, image, audio, and video input with text generation |
+| ERNIE-5.5-Flash | BF16 / FP8 / FP4 | Text, image, audio, and video input with text generation |
 
 Set `VLLM_USE_MODELSCOPE=True` to download from
 [ModelScope](https://www.modelscope.cn/models/baidu/ERNIE-5.5-Flash-Base); the
@@ -72,57 +72,19 @@ and does not include `ernie`.
 
 ### ERNIE-5.5-Flash
 
-Pass the original ERNIE-5.5-Flash checkpoint directory with `config.json`, the
-tokenizer files, and the safetensors shards. The plugin recognizes the nested
-text and encoder configs and loads both from the same checkpoint.
 
 ```bash
-VLLM_USE_BREAKABLE_CUDAGRAPH=1 vllm serve "$ERNIE_FLASH_MODEL_PATH" \
+VLLM_USE_BREAKABLE_CUDAGRAPH=1 vllm serve  baidu/ERNIE-5.5-Flash \
     --trust-remote-code \
-    --served-model-name ernie-5.5-flash \
-    --api-server-count 1 \
-    --cudagraph-metrics \
-    --dtype bfloat16 --kv-cache-dtype fp8 \
+    --reasoning-parser ernie5 --tool-call-parser ernie5 --enable-auto-tool-choice \
     --data-parallel-size 4 --enable-expert-parallel --enable-ep-weight-filter \
-    --max-model-len 32768 --max-num-seqs 8 --max-num-batched-tokens 4096 \
-    --gpu-memory-utilization 0.80 \
-    --skip-mm-profiling \
-    --limit-mm-per-prompt '{"image":4,"audio":2,"video":1}' \
-    --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,64,128,256,512]}'
+    --kv-cache-dtype fp8 \
+    --attention-config '{"indexer_kv_dtype":"mxfp4"}' \
+    --max-model-len 262144 --max-num-seqs 128 \
+    --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}' \
+    --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256,384,512,640,768,896,1024]}'
 ```
 
-Use `/v1/chat/completions` with `image_url`, `input_audio` or `audio_url`, and
-`video_url` content parts. The original Omni Flash checkpoint samples video at
-0.5 FPS with a default cap of 32 frames. For the BF16 `step_10000` checkpoint,
-the release processor samples at 2 FPS in 10-second segments. The frame budget
-depends on the context length. Set `fps` and `max_frames` in `video_url` to
-adjust sampling. Each segment places the MP4 audio track after its frames and
-uses silence for a missing track. Set `"use_audio": false` in `video_url` for
-frames-only input. The segment audio path uses TorchCodec 0.17 or newer.
-
-For SGLang-compatible standalone audio decoding, install `soundfile` and `soxr`
-in the serving environment and pass
-`--media-io-kwargs '{"audio":{"audio_backend":"soundfile"}}'`.
-
-The `step_10000` decoder uses two passes and rank-128 KV reuse with pipeline
-parallel size 1 and local paged KV caches. To use the bundled DSpark draft with
-five proposals per verification step, add
-`--speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic"}'`
-and include `6,12,24,48` in `cudagraph_capture_sizes`. The decoder uses
-breakable CUDA graphs for prefill within the configured capture sizes and full
-CUDA graphs for decode and verification.
-
-The merged `step_10000-w8a8-dspark` and `step_10000-w4a8-dspark` checkpoints
-carry their quantization settings and the DSpark draft in the same directory.
-Set `ERNIE_FLASH_MODEL_PATH` to the checkpoint directory and use the command
-above with the DSpark and capture settings. vLLM uses the checkpoint's 128×128
-block FP8 settings. W4A8 uses packed MXFP4 for routed expert weights in the
-decoder and draft. The multimodal encoder and HCA grouped output projection
-are BF16 in both exports. On Blackwell, pass `--moe-backend deep_gemm` for
-W4A8 to use the DeepGEMM MXFP4 path. The auto-selected FlashInfer TRT-LLM
-backend can require downloading GEMM cubins on first use.
-Set `VLLM_DEEP_GEMM_WARMUP=skip` to skip bulk FP8 kernel precompilation at
-startup. The kernels can still compile on first use.
 
 ### ERNIE-5.5-Flash-Preview and Base text checkpoints
 
